@@ -687,4 +687,69 @@ bool patch_rain_occ_depth(const void* code, size_t size, unsigned depth_slot, st
     patched = std::move(out);
     return true;
 }
+
+// Refractive particles read the scene copy at GetScreenCoords + normal * RefrBumpScale:
+//   sample_indexable(texture2d)(float,float,float,float) r1.xyz, r1.xyxx, t4.xyzw, s2   (envMapSamplerRefr)
+// The screen UV itself is right below scale 1 (PS_ScreenSize.zw is the full size's half texel), but the normal offset
+// carries the reads of the rain ripples' crests past the sub-rect's edge, where the copy holds no current frame
+// (bright stripes): bright rings at DLSS Quality where DLAA's clamp sampler stayed on the screen's edge. Each such
+// read gets `min rN.xy, coordinate, cb13[0].xyxx` in a new temp register. Fails closed on any other shape.
+bool patch_particle_refraction(const void* code, size_t size, unsigned refr_slot, std::vector<uint8_t>& patched) {
+    patched.clear();
+    const auto* b = static_cast<const uint8_t*>(code);
+    if (!verified(b, size))
+        return false;
+    uint32_t reg = ~0u;
+    unsigned samples = 0;
+    bool b13 = false;
+    auto scan = [&](const uint8_t* instr, uint32_t op, uint32_t n, std::vector<uint8_t>& words) {
+        words.insert(words.end(), instr, instr + n * 4);
+        if (op == 89 && n >= 4 && read(instr + 2 * 4) == 13)
+            b13 = true;
+        if (op == 104 && n == 2)
+            reg = read(instr + 4);
+        if (op >= 69 && op <= 74) {
+            Instr in{instr, op, n};
+            Operand so[3];
+            if (!in.operands(so, 3) || so[2].type != kResource || so[2].index[0] != refr_slot)
+                return true;
+            ++samples;
+            // A temp or input register read as .xy (swizzle xyxx or xyxy).
+            if ((so[1].type != kTemp && so[1].type != 1) || so[1].mode != 1 || so[1].neg || so[1].words != 2 ||
+                (so[1].bits & 0xf) != 0x4)
+                return false;
+        }
+        return true;
+    };
+    std::vector<uint8_t> ignored;
+    if (!rewrite_program(b, size, scan, ignored, false) || b13 || reg == ~0u || !samples)
+        return false;
+    auto edit = [&](const uint8_t* instr, uint32_t op, uint32_t n, std::vector<uint8_t>& words) {
+        Instr in{instr, op, n};
+        Operand so[3];
+        const bool refr = op >= 69 && op <= 74 && in.operands(so, 3) && so[2].type == kResource &&
+                          so[2].index[0] == refr_slot;
+        const size_t c = refr ? so[0].words + in.first_operand() : 0;
+        if (refr) {
+            //   min rN.xy, coordinate, cb13[0].xyxx
+            for (auto v : {0x08000033u, 0x00100032u, reg, read(instr + c * 4), read(instr + (c + 1) * 4), 0x00208046u,
+                           13u, 0u})
+                append(words, v);
+        }
+        const size_t at = words.size();
+        words.insert(words.end(), instr, instr + n * 4);
+        if (op == 104)
+            store(words, at + 4, reg + 1);
+        if (refr) {
+            store(words, at + c * 4, 0x00100046);  // the coordinate becomes rN.xyxx
+            store(words, at + (c + 1) * 4, reg);
+        }
+        return true;
+    };
+    std::vector<uint8_t> out;
+    if (!rewrite_program(b, size, edit, out, true))
+        return false;
+    patched = std::move(out);
+    return true;
+}
 } // namespace kc::dxbc

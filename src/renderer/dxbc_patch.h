@@ -22,4 +22,8 @@ bool patch_scene_rain_reads(const void* code, size_t size, const unsigned* slots
 // SceneRainOccAccumulatePS: its scene depth read (texture depth_slot, at the WPOS vertex position) is scaled by
 // cb13[0].xy, which the caller binds to the viewport scale. Fails closed on any other shape.
 bool patch_rain_occ_depth(const void* code, size_t size, unsigned depth_slot, std::vector<uint8_t>& patched);
+// Refractive particle shaders (Particles.cfx ParticlePS, %REFRACTION): every read of the scene copy (texture
+// refr_slot) has its coordinate clamped to cb13[0].xy, which the caller binds to the sub-rect's far edge (minus half
+// a texel). Fails closed on any other shape.
+bool patch_particle_refraction(const void* code, size_t size, unsigned refr_slot, std::vector<uint8_t>& patched);
 } // namespace kc::dxbc

@@ -169,6 +169,35 @@ bool rain_occ_accumulate(const void* code, SIZE_T size, unsigned& depth) {
     }
     return found_occ && found_depth;
 }
+// Refractive particle shaders (Particles.cfx ParticlePS with %REFRACTION; Particles.cfx is the only shader with
+// g_gridCenter, Illum shares the rest of its PER_BATCH layout): the envMapSamplerRefr ($SceneTarget copy) texture
+// register.
+bool particle_refraction(const void* code, SIZE_T size, unsigned& refr) {
+    const auto* bytes = static_cast<const char*>(code);
+    auto contains = [&](const char* name, size_t n) {
+        for (SIZE_T i = 0; i + n <= size; ++i)
+            if (!std::memcmp(bytes + i, name, n))
+                return true;
+        return false;
+    };
+    constexpr char grid[] = "g_gridCenter", name[] = "envMapSamplerRefr";
+    if (!contains(grid, sizeof(grid)) || !contains(name, sizeof(name)))
+        return false;
+    ComPtr<ID3D11ShaderReflection> r;
+    if (FAILED(D3DReflect(code, size, __uuidof(ID3D11ShaderReflection), reinterpret_cast<void**>(r.GetAddressOf()))))
+        return false;
+    D3D11_SHADER_DESC desc{};
+    r->GetDesc(&desc);
+    for (UINT i = 0; i < desc.BoundResources; ++i) {
+        D3D11_SHADER_INPUT_BIND_DESC d{};
+        if (SUCCEEDED(r->GetResourceBindingDesc(i, &d)) && d.Type == D3D_SIT_TEXTURE &&
+            d.Dimension == D3D_SRV_DIMENSION_TEXTURE2D && !std::strcmp(d.Name, name)) {
+            refr = d.BindPoint;
+            return true;
+        }
+    }
+    return false;
+}
 constexpr char kStencil[] = R"(
 Texture2D<uint2> StencilTex : register(t4);
 float4 main(float4 p : SV_Position) : SV_Target {
@@ -205,6 +234,9 @@ Shader classify_ps(ID3D11Device* device, const void* code, SIZE_T size) {
     unsigned occ_depth = 0;
     if (kind == Kind::None && rain_occ_accumulate(code, size, occ_depth))
         kind = Kind::RainOccDepth;
+    unsigned refr = 0;
+    if (kind == Kind::None && particle_refraction(code, size, refr))
+        kind = Kind::ParticleRefraction;
     if (kind == Kind::None)
         return {};
     ComPtr<ID3D11PixelShader> replacement;
@@ -257,12 +289,24 @@ Shader classify_ps(ID3D11Device* device, const void* code, SIZE_T size) {
         static int logged;
         if (SUCCEEDED(hr) && logged++ < 4)
             logf("subrect: rain occlusion shader #%d: depth read moved into the sub-rect", logged);
+    } else if (kind == Kind::ParticleRefraction) {
+        std::vector<uint8_t> patched;
+        if (!dxbc::patch_particle_refraction(code, size, refr, patched)) {
+            static int logged;
+            if (logged++ < 4)
+                logf("subrect: refractive particle shader (t%u) not recognised, left as is", refr);
+            return {};
+        }
+        hr = device->CreatePixelShader(patched.data(), patched.size(), nullptr, &replacement);
+        static int logged;
+        if (SUCCEEDED(hr) && logged++ < 4)
+            logf("subrect: refractive particle shader #%d: scene reads clamped to the sub-rect", logged);
     }
     if (FAILED(hr)) {
         logf("subrect: shader correction setup failed 0x%08lx", hr);
         return {};
     }
-    Shader shader{kind, replacement.Get()};
+    Shader shader{kind, replacement.Get(), kind == Kind::ParticleRefraction ? refr : 0};
     if (replacement) {
         std::lock_guard lock(g_mutex);
         g_replacements.push_back(std::move(replacement));
@@ -314,6 +358,26 @@ DrawState before_draw(ID3D11DeviceContext* ctx, Shader shader, ID3D11PixelShader
         // The WPOS vertex position spans the viewport (the sub-rect); the depth holds the frame at that scale.
         const game::Vec2 s = game::current_viewport_scale();
         if (!(s.x < 0.999f || s.y < 0.999f) || s.x <= 0 || s.y <= 0 || !bind_params({s.x, s.y, 0, 0}))
+            return old;
+    }
+    if (shader.kind == Kind::ParticleRefraction) {
+        // The scene copy holds the frame in its top-left (viewport scale) part: clamp half a texel inside it.
+        const game::Vec2 s = game::current_viewport_scale();
+        if (!(s.x < 0.999f || s.y < 0.999f) || s.x <= 0 || s.y <= 0)
+            return old;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        ctx->PSGetShaderResources(shader.slot, 1, &srv);
+        if (!srv)
+            return old;
+        ComPtr<ID3D11Resource> res;
+        srv->GetResource(&res);
+        D3D11_RESOURCE_DIMENSION dim;
+        res->GetType(&dim);
+        if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+            return old;
+        D3D11_TEXTURE2D_DESC td;
+        static_cast<ID3D11Texture2D*>(res.Get())->GetDesc(&td);
+        if (!td.Width || !td.Height || !bind_params({s.x - 0.5f / td.Width, s.y - 0.5f / td.Height, 0, 0}))
             return old;
     }
     const bool hair = shader.kind == Kind::HairOpaqueContact || shader.kind == Kind::HairContact;
