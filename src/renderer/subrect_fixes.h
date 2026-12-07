@@ -3,7 +3,7 @@
 
 namespace kc::subrect_fixes {
 enum class Kind { None, Stencil, Contact, Bloom, Caustics, WaterReflection, HairOpaqueContact, HairContact,
-                  WaterSurface };
+                  WaterSurface, SceneRain, RainOccDepth };
 struct Shader {
     Kind kind = Kind::None;
     ID3D11PixelShader* replacement = nullptr;
