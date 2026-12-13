@@ -15,4 +15,15 @@ bool patch_forward_depth_origins(const void* code, size_t size, std::vector<uint
 // texture register, PS_HPosScale is cb<hpos_cb>[hpos_vec]. Fails closed on any other shape.
 bool patch_water_refl_fallback(const void* code, size_t size, unsigned refl_slot, unsigned hpos_cb,
                                unsigned hpos_vec, std::vector<uint8_t>& patched);
+// SceneRainPS: the textures in `slots` (sub-rect layout) are read at the depth texture's (depth_slot)
+// HPosScale-scaled projected UV instead of the full-screen one. Fails closed on any other shape.
+bool patch_scene_rain_reads(const void* code, size_t size, const unsigned* slots, size_t nslots, unsigned depth_slot,
+                            std::vector<uint8_t>& patched);
+// SceneRainOccAccumulatePS: its scene depth read (texture depth_slot, at the WPOS vertex position) is scaled by
+// cb13[0].xy, which the caller binds to the viewport scale. Fails closed on any other shape.
+bool patch_rain_occ_depth(const void* code, size_t size, unsigned depth_slot, std::vector<uint8_t>& patched);
+// Refractive particle shaders (Particles.cfx ParticlePS, %REFRACTION): every read of the scene copy (texture
+// refr_slot) has its coordinate clamped to cb13[0].xy, which the caller binds to the sub-rect's far edge (minus half
+// a texel). Fails closed on any other shape.
+bool patch_particle_refraction(const void* code, size_t size, unsigned refr_slot, std::vector<uint8_t>& patched);
 } // namespace kc::dxbc
