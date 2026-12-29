@@ -1,0 +1,62 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build Steam release
+        shell: cmd
+        run: call build.cmd dist
+
+      - name: Build and run WARP tests
+        shell: cmd
+        run: |
+          cmake -B build -DKCD_BUILD_TESTS=ON
+          cmake --build build --target ui_depth_warp
+          ctest --test-dir build --output-on-failure
+
+      - name: Build GOG release
+        shell: cmd
+        run: call build.cmd gog dist
+
+      - name: Verify release packages
+        shell: pwsh
+        run: |
+          $zips = Get-ChildItem dist\*.zip | Sort-Object Name
+          $zips | Format-Table Name, Length
+          if ($zips.Count -lt 2) { throw "Expected both Steam and GOG zips in dist\" }
+          $hashes = @{}
+          foreach ($z in $zips) {
+            $tmp = Join-Path $env:RUNNER_TEMP $z.BaseName
+            if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+            Expand-Archive -Path $z.FullName -DestinationPath $tmp
+            $dll = Join-Path $tmp "dinput8.dll"
+            $h = (Get-FileHash $dll -Algorithm SHA256).Hash
+            Write-Host "$($z.Name): dinput8.dll SHA256 = $h"
+            $hashes[$z.Name] = $h
+          }
+          if (($hashes.Values | Select-Object -Unique).Count -ne $hashes.Count) {
+            throw "Steam and GOG dinput8.dll hashes are identical!"
+          }
+
+      - name: Upload release zips
+        uses: actions/upload-artifact@v4
+        with:
+          name: kcd-clarity-dist
+          path: dist/*.zip
+          if-no-files-found: error
