@@ -52,12 +52,15 @@ namespace kc::overlay {
 static std::recursive_mutex g_render_mutex;
 static bool g_initialized;
 static bool g_failed;
-static IDXGISwapChain* g_swapchain;  // owned only for the hidden shared-copy presenter
+static IDXGISwapChain* g_swapchain;  // identity only, no reference held
 static HWND g_window;
 static HWND g_render_window;
 static bool g_bridge;
 static bool g_bridge_drawn;
-static ID3D11Texture2D* g_rtv_source;  // identity only; g_rtv owns the resource reference
+static IUnknown* g_bridge_buffers[8];  // non-owning COM identities of g_swapchain's buffers
+static UINT g_bridge_buffer_count;
+static DXGI_SWAP_CHAIN_DESC g_swapchain_desc;
+static bool g_has_swapchain_desc;
 static WNDPROC g_game_wndproc;
 static ID3D11Device* g_device;
 static ID3D11DeviceContext* g_context;
@@ -244,22 +247,56 @@ static void read_gpu(ID3D11Device* device) {
 }
 
 static HWND visible_game_window() {
-    struct Search { HWND result = nullptr; unsigned count = 0; } search;
+    struct Search {
+        HWND by_title = nullptr;
+        unsigned title_count = 0;
+        HWND by_class = nullptr;
+        unsigned class_count = 0;
+    } search;
     EnumWindows([](HWND hwnd, LPARAM param) -> BOOL {
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
         if (pid != GetCurrentProcessId() || !IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER))
             return TRUE;
+        auto& found = *reinterpret_cast<Search*>(param);
         wchar_t title[128] = {};
         GetWindowTextW(hwnd, title, 128);
-        if (lstrcmpiW(title, L"Kingdom Come: Deliverance") != 0)
-            return TRUE;
-        auto& found = *reinterpret_cast<Search*>(param);
-        found.result = hwnd;
-        ++found.count;
+        if (lstrcmpiW(title, L"Kingdom Come: Deliverance") == 0) {
+            found.by_title = hwnd;
+            ++found.title_count;
+        }
+        wchar_t cls[64] = {};
+        GetClassNameW(hwnd, cls, 64);
+        if (lstrcmpiW(cls, L"CryENGINE") == 0) {
+            found.by_class = hwnd;
+            ++found.class_count;
+        }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&search));
-    return search.count == 1 ? search.result : nullptr;
+    if (search.title_count == 1)
+        return search.by_title;
+    return search.class_count == 1 ? search.by_class : nullptr;
+}
+
+static void refresh_bridge_buffers(IDXGISwapChain* swapchain) {
+    std::lock_guard lock(g_render_mutex);
+    g_bridge_buffer_count = 0;
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (FAILED(swapchain->GetDesc(&desc)))
+        return;
+    g_swapchain_desc = desc;
+    g_has_swapchain_desc = true;
+    for (UINT i = 0; i < desc.BufferCount && g_bridge_buffer_count < 8; ++i) {
+        ID3D11Texture2D* buffer = nullptr;
+        if (SUCCEEDED(swapchain->GetBuffer(i, IID_PPV_ARGS(&buffer)))) {
+            IUnknown* identity = nullptr;
+            if (SUCCEEDED(buffer->QueryInterface(IID_PPV_ARGS(&identity)))) {
+                g_bridge_buffers[g_bridge_buffer_count++] = identity;
+                identity->Release();
+            }
+            buffer->Release();
+        }
+    }
 }
 
 static bool init(IDXGISwapChain* swapchain) {
@@ -277,8 +314,8 @@ static bool init(IDXGISwapChain* swapchain) {
         if (HWND real_window = visible_game_window()) {
             g_window = real_window;
             g_bridge = true;
-            logf("overlay: bridge1 input window %p, hidden render window %p; draw before shared copy",
-                 g_window, g_render_window);
+            logf("overlay: hidden render window %p; routing input to visible game window %p, drawing before shared copy",
+                 g_render_window, g_window);
         }
     }
 
@@ -295,8 +332,6 @@ static bool init(IDXGISwapChain* swapchain) {
     g_game_wndproc = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&wndproc)));
     g_swapchain = swapchain;
-    if (g_bridge)
-        g_swapchain->AddRef();  // the copy hook may run before a replacement swapchain's first Present
     g_menu_visible = config().show_on_start;
     QueryPerformanceFrequency(&g_qpc_freq);
     QueryPerformanceCounter(&g_qpc_last);
@@ -640,8 +675,16 @@ static void draw_debug_window(IDXGISwapChain* swapchain) {
     if (ImGui::CollapsingHeader("Status", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::Text("WHGame.dll 0x%llx, PE timestamp 0x%08x", (unsigned long long)s.game_base, s.game_timestamp);
         ImGui::Text("GPU %s (vendor 0x%04x)", g_gpu_name, g_gpu_vendor);
-        DXGI_SWAP_CHAIN_DESC desc;
-        if (SUCCEEDED(swapchain->GetDesc(&desc)))
+        DXGI_SWAP_CHAIN_DESC desc{};
+        bool has_desc = false;
+        if (swapchain) {
+            has_desc = SUCCEEDED(swapchain->GetDesc(&desc));
+        } else {
+            std::lock_guard lock(g_render_mutex);
+            desc = g_swapchain_desc;
+            has_desc = g_has_swapchain_desc;
+        }
+        if (has_desc)
             ImGui::Text("Back buffer %ux%u, format %d, %u buffers", desc.BufferDesc.Width, desc.BufferDesc.Height,
                         (int)desc.BufferDesc.Format, desc.BufferCount);
         ImGui::Text("Frame %llu, %.1f fps (%.2f ms)", (unsigned long long)g_frames,
@@ -670,21 +713,20 @@ static void render_frame(IDXGISwapChain* swapchain, ID3D11Texture2D* source) {
         if (g_failed)
             return;
     }
-    // A hidden DX11 Present happens after OptiScaler has already copied the frame to DX12.
-    // The copy hook calls this function with the actual source buffer instead.
-    if (g_bridge && !source)
-        return;
-    if (swapchain != g_swapchain) {
+    if (swapchain && swapchain != g_swapchain) {
         DXGI_SWAP_CHAIN_DESC desc;
         if (FAILED(swapchain->GetDesc(&desc)) || desc.OutputWindow != g_render_window)
             return;  // some other swapchain (not the game window)
         logf("overlay: game window has a new swapchain %p", swapchain);
         on_resize_begin();
-        if (g_bridge) {
-            swapchain->AddRef();
-            g_swapchain->Release();
-        }
         g_swapchain = swapchain;
+    }
+    // A hidden DX11 Present happens after OptiScaler has already copied the frame to DX12.
+    // Refresh the tracked back-buffer identities while swapchain is guaranteed live, and let the copy hook draw.
+    if (g_bridge && !source) {
+        refresh_bridge_buffers(swapchain);
+        g_bridge_drawn = false;
+        return;
     }
 
     update_timing();
@@ -707,26 +749,29 @@ static void render_frame(IDXGISwapChain* swapchain, ID3D11Texture2D* source) {
 
     POINT motion = drain_messages();
     std::lock_guard lock(g_render_mutex);
-    if (source && g_rtv_source != source) {
-        if (g_rtv)
-            g_rtv->Release();
-        g_rtv = nullptr;
-        g_rtv_source = nullptr;
-    }
-    if (!g_rtv) {
-        ID3D11Texture2D* back_buffer = nullptr;
-        if (source) {
-            back_buffer = source;
-            back_buffer->AddRef();
-        } else if (FAILED(swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buffer))))
-            return;
-        HRESULT hr = g_device->CreateRenderTargetView(back_buffer, nullptr, &g_rtv);
-        back_buffer->Release();
+    ID3D11RenderTargetView* target_rtv = nullptr;
+    ID3D11RenderTargetView* temp_rtv = nullptr;
+    if (source) {
+        // Bridge mode: create a draw-local RTV so we never hold a reference to hidden-presenter buffers across frames.
+        HRESULT hr = g_device->CreateRenderTargetView(source, nullptr, &temp_rtv);
         if (FAILED(hr)) {
             logf("overlay: CreateRenderTargetView failed 0x%08lx", hr);
             return;
         }
-        g_rtv_source = source;
+        target_rtv = temp_rtv;
+    } else {
+        if (!g_rtv) {
+            ID3D11Texture2D* back_buffer = nullptr;
+            if (FAILED(swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back_buffer))))
+                return;
+            HRESULT hr = g_device->CreateRenderTargetView(back_buffer, nullptr, &g_rtv);
+            back_buffer->Release();
+            if (FAILED(hr)) {
+                logf("overlay: CreateRenderTargetView failed 0x%08lx", hr);
+                return;
+            }
+        }
+        target_rtv = g_rtv;
     }
 
     ImGui::GetIO().MouseDrawCursor = visible;
@@ -750,7 +795,7 @@ static void render_frame(IDXGISwapChain* swapchain, ID3D11Texture2D* source) {
     ID3D11RenderTargetView* saved_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     ID3D11DepthStencilView* saved_dsv = nullptr;
     g_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, saved_rtvs, &saved_dsv);
-    g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
+    g_context->OMSetRenderTargets(1, &target_rtv, nullptr);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     g_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, saved_rtvs, saved_dsv);
     for (auto* rtv : saved_rtvs)
@@ -758,11 +803,12 @@ static void render_frame(IDXGISwapChain* swapchain, ID3D11Texture2D* source) {
             rtv->Release();
     if (saved_dsv)
         saved_dsv->Release();
+    if (temp_rtv)
+        temp_rtv->Release();
 }
 
 void on_present(IDXGISwapChain* swapchain) {
     render_frame(swapchain, nullptr);
-    g_bridge_drawn = false;
 }
 
 void before_copy(ID3D11DeviceContext* ctx, ID3D11Resource* destination, ID3D11Resource* source) {
@@ -776,35 +822,33 @@ void before_copy(ID3D11DeviceContext* ctx, ID3D11Resource* destination, ID3D11Re
     target->Release();
     if (!(target_desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE)))
         return;
-    DXGI_SWAP_CHAIN_DESC desc{};
-    if (FAILED(g_swapchain->GetDesc(&desc)))
+    // Match the source against the presenter's own back-buffer COM identities without retaining swapchain/buffer refs.
+    IUnknown* source_identity = nullptr;
+    if (FAILED(source->QueryInterface(IID_PPV_ARGS(&source_identity))))
         return;
-    // Match the source against the presenter's own buffers, never arbitrary game/NR textures.
-    // Do not retain buffer references across ResizeBuffers.
-    ID3D11Texture2D* matched = nullptr;
-    for (UINT i = 0; i < desc.BufferCount && i < 8; ++i) {
-        ID3D11Texture2D* buffer = nullptr;
-        if (SUCCEEDED(g_swapchain->GetBuffer(i, IID_PPV_ARGS(&buffer)))) {
-            IUnknown* buffer_identity = nullptr;
-            IUnknown* source_identity = nullptr;
-            buffer->QueryInterface(IID_PPV_ARGS(&buffer_identity));
-            source->QueryInterface(IID_PPV_ARGS(&source_identity));
-            bool same = buffer_identity && buffer_identity == source_identity;
-            if (buffer_identity) buffer_identity->Release();
-            if (source_identity) source_identity->Release();
-            if (same) { matched = buffer; break; }
-            buffer->Release();
+    bool match = false;
+    {
+        std::lock_guard lock(g_render_mutex);
+        for (UINT i = 0; i < g_bridge_buffer_count; ++i) {
+            if (g_bridge_buffers[i] == source_identity) {
+                match = true;
+                break;
+            }
         }
     }
-    if (!matched)
+    source_identity->Release();
+    if (!match)
+        return;
+    ID3D11Texture2D* matched = nullptr;
+    if (FAILED(source->QueryInterface(IID_PPV_ARGS(&matched))))
         return;
     g_bridge_drawn = true;  // also prevents recursion from the overlay backend's own copy calls
     static bool logged;
     if (!logged) {
         logged = true;
-        logf("overlay: bridge1 matched shared back-buffer copy; drawing F8/F3 on the visible frame");
+        logf("overlay: matched shared back-buffer copy; drawing F8/F3 on the visible frame");
     }
-    render_frame(g_swapchain, matched);
+    render_frame(nullptr, matched);
     matched->Release();
 }
 
@@ -814,7 +858,8 @@ void on_resize_begin() {
         g_rtv->Release();
         g_rtv = nullptr;
     }
-    g_rtv_source = nullptr;
+    g_bridge_buffer_count = 0;
+    g_has_swapchain_desc = false;
     g_bridge_drawn = false;
 }
 

@@ -97,12 +97,6 @@ static DrawInstancedFn o_draw_instanced;
 static OMSetTargetsAndUavsFn o_om_set_targets_and_uavs;
 static CopyResourceFn o_copy_resource;
 
-static void STDMETHODCALLTYPE hk_copy_resource(ID3D11DeviceContext* ctx, ID3D11Resource* destination,
-                                               ID3D11Resource* source) {
-    overlay::before_copy(ctx, destination, source);
-    o_copy_resource(ctx, destination, source);
-}
-
 static Status g_status;
 static std::mutex g_mutex;  // guards g_taa (written on shader-creating threads, read on the render thread)
 static std::vector<TaaShader> g_taa;
@@ -122,6 +116,13 @@ static bool g_bound_bloom_vs;
 static UINT g_ps_classes, g_vs_classes, g_cs_classes;
 static uint32_t g_ps_slots = resource_slots::all, g_vs_slots = resource_slots::all, g_cs_slots = resource_slots::all;
 static thread_local bool t_inside;         // our own draws do not re-enter
+
+static void STDMETHODCALLTYPE hk_copy_resource(ID3D11DeviceContext* ctx, ID3D11Resource* destination,
+                                               ID3D11Resource* source) {
+    if (!t_inside)
+        overlay::before_copy(ctx, destination, source);
+    o_copy_resource(ctx, destination, source);
+}
 
 const Status& status() { return g_status; }
 const TaaShader* last_taa_shader() { return g_last_taa; }
@@ -610,7 +611,7 @@ bool install() {
                                   reinterpret_cast<void**>(&o_om_set_targets_and_uavs));
     MH_STATUS s19 = MH_CreateHook(cvt[kCopyResourceSlot], &hk_copy_resource,
                                   reinterpret_cast<void**>(&o_copy_resource));
-    logf("d3d11: CopyResource bridge1 hook %s", MH_StatusToString(s19));
+    logf("d3d11: optional CopyResource hook %s", MH_StatusToString(s19));
     MH_STATUS s4 = MH_EnableHook(MH_ALL_HOOKS);
     ctx->Release();
     device->Release();
@@ -623,10 +624,11 @@ bool install() {
          MH_StatusToString(s7), MH_StatusToString(s8), MH_StatusToString(s9), MH_StatusToString(s10),
          MH_StatusToString(s11), MH_StatusToString(s12), MH_StatusToString(s13), MH_StatusToString(s14), MH_StatusToString(s15),
          MH_StatusToString(s16), MH_StatusToString(s17), MH_StatusToString(s18), MH_StatusToString(s4));
+    // s19 is optional (only needed for hidden shared-presenter overlays) and does not affect core status.
     g_status.installed = s1 == MH_OK && s2 == MH_OK && s3 == MH_OK && s4 == MH_OK && s5 == MH_OK && s6 == MH_OK &&
                          s7 == MH_OK && s8 == MH_OK && s9 == MH_OK && s10 == MH_OK && s11 == MH_OK && s12 == MH_OK &&
                          s13 == MH_OK && s14 == MH_OK && s15 == MH_OK && s16 == MH_OK && s17 == MH_OK &&
-                         s18 == MH_OK && s19 == MH_OK;
+                         s18 == MH_OK;
     return g_status.installed;
 }
 
