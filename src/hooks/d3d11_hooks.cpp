@@ -187,6 +187,7 @@ static HRESULT STDMETHODCALLTYPE hk_create_pixel_shader(ID3D11Device* device, co
             const subrect_fixes::Shader fix = subrect_fixes::classify_ps(device, code, size);
             tag.kind = fix.kind;
             tag.replacement = fix.replacement;
+            tag.slot = fix.slot;
         }
         shader_tag::set(*out, tag);
         screen_size_fix::Shader f;
@@ -456,7 +457,7 @@ static void STDMETHODCALLTYPE hk_ps_set_shader(ID3D11DeviceContext* ctx, ID3D11P
         g_ps_classes = n;
         const shader_tag::Tag tag = shader_tag::get(ps, n);
         g_ps_slots = tag.slots;
-        g_bound_subrect = {tag.kind, tag.replacement};
+        g_bound_subrect = {tag.kind, tag.replacement, tag.slot};
         g_bound_taa = nullptr;
         g_bound_fix = nullptr;
         if (ps) {

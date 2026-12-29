@@ -3,10 +3,11 @@
 
 namespace kc::subrect_fixes {
 enum class Kind { None, Stencil, Contact, Bloom, Caustics, WaterReflection, HairOpaqueContact, HairContact,
-                  WaterSurface };
+                  WaterSurface, SceneRain, RainOccDepth, ParticleRefraction };
 struct Shader {
     Kind kind = Kind::None;
     ID3D11PixelShader* replacement = nullptr;
+    unsigned slot = 0;  // ParticleRefraction: the scene copy's texture register
 };
 // Classifies a game pixel shader and builds its replacement. Must run inside d3d11::ScopedInside.
 // Replacements stay alive for the process lifetime; the caller stores the result in the shader's tag.

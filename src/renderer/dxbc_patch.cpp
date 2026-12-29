@@ -479,4 +479,277 @@ bool patch_water_refl_fallback(const void* code, size_t size, unsigned refl_slot
     patched = std::move(out);
     return true;
 }
+
+// SceneRainPS reads screen textures at tcProj = v[A].xy / v[A].w (full-screen UVs) but its depth at
+// scaledTCProj = v[B].xy / v[B].w (the same UVs times g_VS_HPosScale):
+//   div r1.xy, v1.xyxx, v1.wwww  ...  sample r2.xyz, r1.xyxx, t5, s6    (sub-rect texture)
+//                                ...  sample r1.x, r1.xyxx, t2, s2      (sub-rect texture)
+//   div r0.yz, v2.xxyx, v2.wwww  ...  sample r0.y, r0.yzyy, t1, s1      (depth)
+// The samples of `slots` are moved to a new temp register holding v[B].xy / v[B].w, computed before the first of
+// them. Original registers are untouched, so the other tcProj reads keep their coordinates.
+bool patch_scene_rain_reads(const void* code, size_t size, const unsigned* slots, size_t nslots, unsigned depth_slot,
+                            std::vector<uint8_t>& patched) {
+    patched.clear();
+    const auto* b = static_cast<const uint8_t*>(code);
+    if (!verified(b, size))
+        return false;
+    std::vector<Instr> code_;
+    const uint32_t count = read(b + 28);
+    if (!count || count > 64 || 32 + count * 4 > size)
+        return false;
+    for (uint32_t j = 0; j < count; ++j) {
+        const size_t off = read(b + 32 + j * 4);
+        if (off < 32 + count * 4 || off > size - 8)
+            return false;
+        const size_t len = read(b + off + 4);
+        if (len > size - off - 8 || (std::memcmp(b + off, "SHEX", 4) && std::memcmp(b + off, "SHDR", 4)))
+            continue;
+        if (!code_.empty() || len < 8 || len % 4)
+            return false;
+        const uint8_t* data = b + off + 8;
+        for (size_t i = 2; i < len / 4;) {
+            const uint32_t token = read(data + i * 4), op = token & 2047, n = (token >> 24) & 127;
+            if (!n || i + n > len / 4)
+                return false;
+            code_.push_back({data + i * 4, op, n});
+            i += n;
+        }
+    }
+    size_t temps = code_.size();
+    for (size_t i = 0; i < code_.size(); ++i)
+        if (code_[i].op == 104) {
+            if (temps != code_.size() || code_[i].n != 2)
+                return false;
+            temps = i;
+        }
+    if (temps == code_.size())
+        return false;
+    const uint32_t reg = read(code_[temps].p + 4);
+    // The only sample of texture `slot`, and its coordinate operand (a temp, swizzled).
+    auto sample_of = [&](unsigned slot, Operand& coord) -> size_t {
+        size_t s = code_.size();
+        Operand so[3];
+        for (size_t i = 0; i < code_.size(); ++i) {
+            if (code_[i].op < 69 || code_[i].op > 74 || !code_[i].operands(so, 3) || so[2].type != kResource ||
+                so[2].index[0] != slot)
+                continue;
+            if (s != code_.size())
+                return code_.size();
+            s = i;
+            coord = so[1];
+        }
+        if (s == code_.size() || coord.type != kTemp || coord.mode != 1 || coord.neg || coord.words != 2)
+            return code_.size();
+        return s;
+    };
+    constexpr size_t npos = size_t(-1);
+    auto last_writer = [&](uint32_t r, uint32_t c, size_t before) -> size_t {
+        for (size_t i = before; i-- > temps + 1;) {
+            Operand dst;
+            if (!single_destination(code_[i].op) || !code_[i].operands(&dst, 1))
+                return npos;
+            if (dst.type == kTemp && dst.mode == 0 && dst.index[0] == r && (dst.bits & (1u << c)))
+                return i;
+        }
+        return npos;
+    };
+    // The coordinate's .xy come from one  div D, v[K].xy, v[K].wwww : returns K, or ~0u.
+    constexpr uint32_t kInput = 1;
+    auto projected_input = [&](size_t s, const Operand& coord) -> uint32_t {
+        const uint32_t cx = coord.bits & 3, cy = (coord.bits >> 2) & 3;
+        const size_t w = last_writer(coord.index[0], cx, s);
+        Operand o[3];
+        if (w == npos || last_writer(coord.index[0], cy, s) != w || code_[w].op != 14 ||
+            (read(code_[w].p) & 0x80002000u) || !code_[w].operands(o, 3) || o[0].mode != 0 ||
+            o[1].type != kInput || o[1].mode != 1 || o[1].neg || o[2].type != kInput || o[2].mode != 1 ||
+            o[2].neg || o[2].index[0] != o[1].index[0] || o[2].bits != 0xff)
+            return ~0u;
+        // Destination components cx and cy must hold the input's x and y.
+        if (!(o[0].bits & (1u << cx)) || !(o[0].bits & (1u << cy)) || ((o[1].bits >> (2 * cx)) & 3) != 0 ||
+            ((o[1].bits >> (2 * cy)) & 3) != 1)
+            return ~0u;
+        return o[1].index[0];
+    };
+    Operand depth_coord;
+    const size_t d = sample_of(depth_slot, depth_coord);
+    if (d == code_.size() || !nslots || nslots > 8)
+        return false;
+    const uint32_t scaled = projected_input(d, depth_coord);
+    if (scaled == ~0u)
+        return false;
+    // The redirected samples: instruction index and coordinate operand position.
+    size_t at_[8], coord_at_[8], first = code_.size();
+    uint32_t full = ~0u;
+    for (size_t k = 0; k < nslots; ++k) {
+        Operand coord, so[2];
+        const size_t s = sample_of(slots[k], coord);
+        if (s == code_.size() || !code_[s].operands(so, 2))
+            return false;
+        const uint32_t a = projected_input(s, coord);
+        if (a == ~0u || a == scaled || (full != ~0u && a != full))
+            return false;
+        full = a;
+        at_[k] = s;
+        coord_at_[k] = so[0].words + code_[s].first_operand();
+        first = std::min(first, s);
+    }
+    //   div rN.xy, v[scaled].xyxx, v[scaled].wwww
+    const uint32_t div[] = {0x0700000e, 0x00100032, reg, 0x00101046, scaled, 0x00101ff6, scaled};
+    size_t index = 0;
+    auto edit = [&](const uint8_t* instr, uint32_t, uint32_t n, std::vector<uint8_t>& words) {
+        const size_t i = index++;
+        if (i == first)
+            for (auto v : div)
+                append(words, v);
+        const size_t at = words.size();
+        words.insert(words.end(), instr, instr + n * 4);
+        if (i == temps)
+            store(words, at + 4, reg + 1);
+        for (size_t k = 0; k < nslots; ++k)
+            if (i == at_[k]) {
+                // The coordinate operand: rN.xyxx.
+                const size_t c = coord_at_[k];
+                store(words, at + c * 4, (read(instr + c * 4) & ~0xff0u) | (0x04u << 4));
+                store(words, at + (c + 1) * 4, reg);
+            }
+        return true;
+    };
+    std::vector<uint8_t> out;
+    if (!rewrite_program(b, size, edit, out, false) || index != code_.size())
+        return false;
+    patched = std::move(out);
+    return true;
+}
+} // namespace kc::dxbc
+
+namespace kc::dxbc {
+// SceneRainOccAccumulatePS reads the scene depth at baseTC.xy = the WPOS triangle's vertex position (0..1 over the
+// viewport), not at its UV, so the source region our triangle hook passes does not reach it:
+//   sample r0.x, v1.xyxx, t1, s1        (sceneZSampler)
+// Below scale 1 that read the whole depth texture while the frame is in its sub-rect. The read is moved to a new temp
+// register holding v1.xy * cb13[0].xy (the viewport scale, bound by the caller). Fails closed on any other shape.
+bool patch_rain_occ_depth(const void* code, size_t size, unsigned depth_slot, std::vector<uint8_t>& patched) {
+    patched.clear();
+    const auto* b = static_cast<const uint8_t*>(code);
+    if (!verified(b, size))
+        return false;
+    uint32_t reg = ~0u, input = ~0u;
+    unsigned samples = 0;
+    bool b13 = false;
+    // First pass: the temp count, b13 use and the depth sample's input operand.
+    auto scan = [&](const uint8_t* instr, uint32_t op, uint32_t n, std::vector<uint8_t>& words) {
+        words.insert(words.end(), instr, instr + n * 4);
+        if (op == 89 && n >= 4 && read(instr + 2 * 4) == 13)
+            b13 = true;
+        if (op == 104 && n == 2)
+            reg = read(instr + 4);
+        if (op >= 69 && op <= 74) {
+            Instr in{instr, op, n};
+            Operand so[3];
+            if (!in.operands(so, 3) || so[2].type != kResource || so[2].index[0] != depth_slot)
+                return true;
+            ++samples;
+            // An input register read as .xy (swizzle xyxx or xyxy).
+            if (so[1].type != 1 || so[1].mode != 1 || so[1].neg || so[1].words != 2 || (so[1].bits & 0xf) != 0x4)
+                return false;
+            input = so[1].index[0];
+        }
+        return true;
+    };
+    std::vector<uint8_t> ignored;
+    if (!rewrite_program(b, size, scan, ignored, false) || b13 || reg == ~0u || samples != 1 || input == ~0u)
+        return false;
+    //   mul rN.xy, v[input].xyxx, cb13[0].xyxx
+    const uint32_t mul[] = {0x08000038, 0x00100032, reg, 0x00101046, input, 0x00208046, 13, 0};
+    auto edit = [&](const uint8_t* instr, uint32_t op, uint32_t n, std::vector<uint8_t>& words) {
+        Instr in{instr, op, n};
+        Operand so[3];
+        const bool depth = op >= 69 && op <= 74 && in.operands(so, 3) && so[2].type == kResource &&
+                           so[2].index[0] == depth_slot;
+        if (depth)
+            for (auto v : mul)
+                append(words, v);
+        const size_t at = words.size();
+        words.insert(words.end(), instr, instr + n * 4);
+        if (op == 104)
+            store(words, at + 4, reg + 1);
+        if (depth) {
+            // The coordinate operand becomes rN.xyxx (same two words: token + index).
+            const size_t c = so[0].words + in.first_operand();
+            store(words, at + c * 4, 0x00100046);
+            store(words, at + (c + 1) * 4, reg);
+        }
+        return true;
+    };
+    std::vector<uint8_t> out;
+    if (!rewrite_program(b, size, edit, out, true))
+        return false;
+    patched = std::move(out);
+    return true;
+}
+
+// Refractive particles read the scene copy at GetScreenCoords + normal * RefrBumpScale:
+//   sample_indexable(texture2d)(float,float,float,float) r1.xyz, r1.xyxx, t4.xyzw, s2   (envMapSamplerRefr)
+// The screen UV itself is right below scale 1 (PS_ScreenSize.zw is the full size's half texel), but the normal offset
+// carries the reads of the rain ripples' crests past the sub-rect's edge, where the copy holds no current frame
+// (bright stripes): bright rings at DLSS Quality where DLAA's clamp sampler stayed on the screen's edge. Each such
+// read gets `min rN.xy, coordinate, cb13[0].xyxx` in a new temp register. Fails closed on any other shape.
+bool patch_particle_refraction(const void* code, size_t size, unsigned refr_slot, std::vector<uint8_t>& patched) {
+    patched.clear();
+    const auto* b = static_cast<const uint8_t*>(code);
+    if (!verified(b, size))
+        return false;
+    uint32_t reg = ~0u;
+    unsigned samples = 0;
+    bool b13 = false;
+    auto scan = [&](const uint8_t* instr, uint32_t op, uint32_t n, std::vector<uint8_t>& words) {
+        words.insert(words.end(), instr, instr + n * 4);
+        if (op == 89 && n >= 4 && read(instr + 2 * 4) == 13)
+            b13 = true;
+        if (op == 104 && n == 2)
+            reg = read(instr + 4);
+        if (op >= 69 && op <= 74) {
+            Instr in{instr, op, n};
+            Operand so[3];
+            if (!in.operands(so, 3) || so[2].type != kResource || so[2].index[0] != refr_slot)
+                return true;
+            ++samples;
+            // A temp or input register read as .xy (swizzle xyxx or xyxy).
+            if ((so[1].type != kTemp && so[1].type != 1) || so[1].mode != 1 || so[1].neg || so[1].words != 2 ||
+                (so[1].bits & 0xf) != 0x4)
+                return false;
+        }
+        return true;
+    };
+    std::vector<uint8_t> ignored;
+    if (!rewrite_program(b, size, scan, ignored, false) || b13 || reg == ~0u || !samples)
+        return false;
+    auto edit = [&](const uint8_t* instr, uint32_t op, uint32_t n, std::vector<uint8_t>& words) {
+        Instr in{instr, op, n};
+        Operand so[3];
+        const bool refr = op >= 69 && op <= 74 && in.operands(so, 3) && so[2].type == kResource &&
+                          so[2].index[0] == refr_slot;
+        const size_t c = refr ? so[0].words + in.first_operand() : 0;
+        if (refr) {
+            //   min rN.xy, coordinate, cb13[0].xyxx
+            for (auto v : {0x08000033u, 0x00100032u, reg, read(instr + c * 4), read(instr + (c + 1) * 4), 0x00208046u,
+                           13u, 0u})
+                append(words, v);
+        }
+        const size_t at = words.size();
+        words.insert(words.end(), instr, instr + n * 4);
+        if (op == 104)
+            store(words, at + 4, reg + 1);
+        if (refr) {
+            store(words, at + c * 4, 0x00100046);  // the coordinate becomes rN.xyxx
+            store(words, at + (c + 1) * 4, reg);
+        }
+        return true;
+    };
+    std::vector<uint8_t> out;
+    if (!rewrite_program(b, size, edit, out, true))
+        return false;
+    patched = std::move(out);
+    return true;
+}
 } // namespace kc::dxbc
